@@ -1012,17 +1012,69 @@ namespace KKVDiskHealth
             try { using (var q = new ManagementObjectSearcher("SELECT PNPDeviceID FROM Win32_DiskDrive WHERE Index=" + d.Num)) foreach (ManagementObject o in q.Get()) pnp = "" + o["PNPDeviceID"]; } catch { }
             uint dn;
             if (string.IsNullOrEmpty(pnp) || CM_Locate_DevNodeW(out dn, pnp, 0) != 0) { Status("หาอุปกรณ์ไม่เจอ", T.Bad); return; }
-            string veto = null;
-            for (int lvl = 0; lvl < 3; lvl++)
+            Cursor = Cursors.WaitCursor; Status("กำลังถอด... ปิดการเข้าถึงไดรฟ์", T.Acc); Application.DoEvents();
+            // 1) wait for our own background smartctl reads to finish (they hold the disk open)
+            for (int i = 0; i < 40 && Process.GetProcessesByName("smartctl-7.5").Length > 0; i++) Thread.Sleep(250);
+            // 2) lock + dismount every volume on this disk (same as Windows "Safely remove")
+            var held = new List<SafeFileHandle>(); string busyVol = null;
+            foreach (var root in Vols(d.Num))
             {
-                int vt; var sb = new StringBuilder(512);
-                int r = CM_Request_Device_EjectW(dn, out vt, sb, 512, 0);
-                if (r == 0 && vt == 0) { Status("✔ ถอดเรียบร้อย — ดึงสาย USB ออกได้เลย", T.Good); Dlg.Show("ถอดเรียบร้อย ดึงสายออกได้เลยครับ", "ถอดอุปกรณ์", MessageBoxButtons.OK, MessageBoxIcon.Information); LoadDisks(); return; }
-                if (vt != 0) veto = sb.ToString();
-                uint p; if (CM_Get_Parent(out p, dn, 0) != 0) break; dn = p;
+                var h = CreateFileW(@"\\.\" + root.TrimEnd('\\'), 0xC0000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
+                if (h.IsInvalid) continue;
+                FlushFileBuffers(h); uint br; bool locked = false;
+                for (int t = 0; t < 10 && !(locked = DeviceIoControl(h, 0x90018, IntPtr.Zero, 0, IntPtr.Zero, 0, out br, IntPtr.Zero)); t++) Thread.Sleep(300);
+                if (!locked) { busyVol = root; h.Close(); break; }
+                DeviceIoControl(h, 0x90020, IntPtr.Zero, 0, IntPtr.Zero, 0, out br, IntPtr.Zero);
+                held.Add(h);
             }
-            Status("✖ ถอดไม่ได้ — มีโปรแกรมใช้ดิสก์อยู่" + (string.IsNullOrEmpty(veto) ? "" : " (" + veto + ")") + " ปิดแล้วลองใหม่", T.Bad);
+            if (busyVol != null)
+            {
+                foreach (var h in held) h.Close(); Cursor = Cursors.Default;
+                Status("✖ ถอดไม่ได้ — ไดรฟ์ " + busyVol + " มีไฟล์/โปรแกรมเปิดอยู่ (เช่น Explorer, OneDrive, แอนตี้ไวรัส) ปิดแล้วลองใหม่", T.Bad); return;
+            }
+            // 3) eject the disk node, else its direct parent (USB storage device) — never the hub
+            string why = null; bool ok = false;
+            for (int lvl = 0; lvl < 2 && !ok; lvl++)
+            {
+                for (int t = 0; t < 3 && !ok; t++)
+                {
+                    int vt; var sb = new StringBuilder(260);
+                    int r = CM_Request_Device_EjectW(dn, out vt, sb, sb.Capacity, 0);
+                    ok = r == 0 && vt == 0;
+                    if (!ok) { why = VetoText(vt); Thread.Sleep(500); }
+                }
+                uint p; if (!ok) { if (CM_Get_Parent(out p, dn, 0) != 0) break; dn = p; }
+            }
+            foreach (var h in held) h.Close(); Cursor = Cursors.Default;
+            if (ok) { Status("✔ ถอดเรียบร้อย — ดึงสายออกได้เลย", T.Good); Dlg.Show("ถอดเรียบร้อย ดึงสายออกได้เลยครับ", "ถอดอุปกรณ์", MessageBoxButtons.OK, MessageBoxIcon.Information); LoadDisks(); return; }
+            Status("✖ ถอดไม่ได้ — " + (why ?? "Windows ไม่อนุญาต") + " ลองปิดโปรแกรมที่ใช้ไดรฟ์นี้แล้วกดใหม่", T.Bad);
         }
+        static string VetoText(int v)
+        {
+            switch (v)
+            {
+                case 0: return "Windows ปฏิเสธ";
+                case 5: case 6: return "มีโปรแกรมเปิดไฟล์บนไดรฟ์อยู่";
+                case 3: case 4: return "ไดรเวอร์ไม่ยอมให้ถอด";
+                case 8: return "อุปกรณ์ไม่รองรับการถอด";
+                case 11: return "ระบบกำลังใช้ (เช่น pagefile)";
+                default: return "Windows ปฏิเสธ (veto " + v + ")";
+            }
+        }
+        List<string> Vols(int disk)
+        {
+            var l = new List<string>();
+            try
+            {
+                using (var q = new ManagementObjectSearcher(@"root\Microsoft\Windows\Storage", "SELECT DriveLetter FROM MSFT_Partition WHERE DiskNumber=" + disk))
+                    foreach (ManagementObject o in q.Get()) { char c = Convert.ToChar(o["DriveLetter"]); if (c != '\0') l.Add(c + ":"); }
+            }
+            catch { }
+            return l;
+        }
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern SafeFileHandle CreateFileW(string n, uint a, uint s, IntPtr sa, uint c, uint f, IntPtr t);
+        [DllImport("kernel32.dll")] static extern bool FlushFileBuffers(SafeFileHandle h);
+        [DllImport("kernel32.dll", SetLastError = true)] static extern bool DeviceIoControl(SafeFileHandle h, uint code, IntPtr ib, uint isz, IntPtr ob, uint osz, out uint br, IntPtr ov);
         void Status(string t, Color c) { lStatus.Text = t; lStatus.ForeColor = c; }
         void SetActions(bool on)
         {
@@ -1353,7 +1405,7 @@ namespace KKVDiskHealth
     // ---------------------------------------------------------------- online update (GitHub Releases)
     static class Updater
     {
-        public const string Version = "1.2.1";
+        public const string Version = "1.2.2";
         public const string Repo = "putthipatsri/kkv-disk-health";
         public static string NewVer, Url, Notes;
 
