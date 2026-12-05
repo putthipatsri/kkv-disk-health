@@ -1,4 +1,4 @@
-// KKV Disk Health - portable single-file disk health checker
+﻿// KKV Disk Health - portable single-file disk health checker
 // Read-only: SMART info, SMART self-tests, surface READ scan. Never writes to any disk.
 using System;
 using System.Collections.Generic;
@@ -677,12 +677,127 @@ namespace KKVDiskHealth
         }
     }
 
+    // ---------------------------------------------------------------- themed dialog (replaces MessageBox)
+    class Dlg : Form
+    {
+        string cap, msg; MessageBoxIcon ico; Color ac; string glyph;
+        protected override CreateParams CreateParams { get { var cp = base.CreateParams; cp.ClassStyle |= 0x20000; return cp; } } // drop shadow
+
+        public static DialogResult Show(string text, string caption) { return Show(text, caption, MessageBoxButtons.OK, MessageBoxIcon.Information); }
+        public static DialogResult Show(string text, string caption, MessageBoxButtons b, MessageBoxIcon i)
+        {
+            using (var d = new Dlg(text, caption, b, i))
+            {
+                var o = Form.ActiveForm;
+                if (o != null && !(o is Dlg)) return d.ShowDialog(o);
+                d.StartPosition = FormStartPosition.CenterScreen; return d.ShowDialog();
+            }
+        }
+
+        Dlg(string text, string caption, MessageBoxButtons b, MessageBoxIcon i)
+        {
+            cap = caption; msg = (text ?? "").Replace("\r\n", "\n"); ico = i;
+            FormBorderStyle = FormBorderStyle.None; ShowInTaskbar = false; StartPosition = FormStartPosition.CenterParent;
+            BackColor = T.Card; ForeColor = T.Txt; Font = T.F(10f); DoubleBuffered = true; KeyPreview = true; Text = caption;
+            if (i == MessageBoxIcon.Warning) { ac = T.Warn; glyph = "!"; }
+            else if (i == MessageBoxIcon.Error) { ac = T.Bad; glyph = "✕"; }
+            else if (i == MessageBoxIcon.Question) { ac = T.Acc; glyph = "?"; }
+            else { ac = T.Good; glyph = "✓"; }
+
+            int W = T.P(520), pad = T.P(28), tx = pad + T.P(58);
+            var mf = T.F(10.5f);
+            var sz = TextRenderer.MeasureText(msg, mf, new Size(W - tx - pad, 10000), TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
+            int msgH = Math.Min(sz.Height, T.P(460));
+            int H = pad + T.P(34) + T.P(10) + msgH + T.P(28) + T.P(46) + pad;
+            ClientSize = new Size(W, H);
+
+            var btns = new List<RBtn>();
+            if (b == MessageBoxButtons.YesNo)
+            {
+                btns.Add(Btn("ยกเลิก", DialogResult.No, false)); btns.Add(Btn("ตกลง เริ่มเลย", DialogResult.Yes, true));
+                if (i != MessageBoxIcon.Question) btns[1].Text = "ตกลง";
+                CancelButtonResult = DialogResult.No; OkResult = DialogResult.Yes;
+            }
+            else { btns.Add(Btn("ตกลง", DialogResult.OK, true)); CancelButtonResult = DialogResult.OK; OkResult = DialogResult.OK; }
+            int bx = W - pad;
+            for (int k = btns.Count - 1; k >= 0; k--)
+            {
+                var bt = btns[k]; int bw = Math.Max(T.P(110), TextRenderer.MeasureText(bt.Text, bt.Font).Width + T.P(44));
+                bx -= bw; bt.SetBounds(bx, H - pad - T.P(46), bw, T.P(46)); bx -= T.P(10); Controls.Add(bt);
+            }
+            if (msgH < sz.Height)  // very long text: scrollable box
+            {
+                var tb = new TextBox { Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, BorderStyle = BorderStyle.None, BackColor = T.Card, ForeColor = T.Txt, Font = mf, Text = msg.Replace("\n", "\r\n") };
+                tb.SetBounds(tx, pad + T.P(44), W - tx - pad, msgH); Controls.Add(tb); msg = "";
+            }
+            MouseDown += Drag;
+            Load += (s, e) => { Opacity = 0; var t = new System.Windows.Forms.Timer { Interval = 15 }; t.Tick += (a, c) => { Opacity = Math.Min(1, Opacity + 0.12); if (Opacity >= 1) t.Dispose(); }; t.Start(); };
+        }
+        DialogResult CancelButtonResult, OkResult;
+        RBtn Btn(string t, DialogResult r, bool primary)
+        {
+            var b = new RBtn(t) { Primary = primary, Base = T.Card2, Font = T.F(10f, FontStyle.Bold) };
+            b.BackColor = T.Card; b.Click += (s, e) => { DialogResult = r; Close(); }; return b;
+        }
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            if (e.KeyCode == Keys.Escape) { DialogResult = CancelButtonResult; Close(); }
+            else if (e.KeyCode == Keys.Enter) { DialogResult = OkResult; Close(); }
+            base.OnKeyDown(e);
+        }
+        [DllImport("user32.dll")] static extern bool ReleaseCapture();
+        [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr h, int m, IntPtr w, IntPtr l);
+        void Drag(object s, MouseEventArgs e) { if (e.Button == MouseButtons.Left) { ReleaseCapture(); SendMessage(Handle, 0xA1, (IntPtr)2, IntPtr.Zero); } }
+        protected override void OnResize(EventArgs e)
+        {
+            base.OnResize(e);
+            using (var p = T.RR(new RectangleF(0, 0, Width, Height), T.P(18))) Region = new Region(p);
+        }
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics; T.Hq(g); int pad = T.P(28), tx = pad + T.P(58);
+            using (var p = T.RR(new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f), T.P(18))) using (var pen = new Pen(T.Line, 1.5f)) g.DrawPath(pen, p);
+            using (var lg = new LinearGradientBrush(new Rectangle(0, 0, Width, T.P(4)), ac, T.Mix(ac, T.Acc2, 0.6f), LinearGradientMode.Horizontal))
+                g.FillRectangle(lg, T.P(18), 0, Width - T.P(36), T.P(3));
+            var ir = new Rectangle(pad, pad, T.P(44), T.P(44));
+            using (var b = new SolidBrush(Color.FromArgb(40, ac))) g.FillEllipse(b, ir);
+            using (var pen = new Pen(ac, T.P(2))) g.DrawEllipse(pen, Rectangle.Inflate(ir, -T.P(1), -T.P(1)));
+            T.Text(g, glyph, T.F(15f, FontStyle.Bold), ac, ir, T.Ctr);
+            T.Text(g, cap, T.F(13f, FontStyle.Bold), T.Txt, new Rectangle(tx, pad, Width - tx - pad, T.P(34)), T.L);
+            if (msg != "")
+                TextRenderer.DrawText(g, msg, T.F(10.5f), new Rectangle(tx, pad + T.P(44), Width - tx - pad, Height - pad - T.P(44) - T.P(46) - pad), T.Mix(T.Txt, T.Sub, 0.25f), TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
+        }
+    }
+
+    // ---------------------------------------------------------------- dark context menu
+    class DarkColors : ProfessionalColorTable
+    {
+        public override Color MenuItemSelected { get { return T.Mix(T.Card2, T.Acc, 0.25f); } }
+        public override Color MenuItemBorder { get { return T.Mix(T.Card2, T.Acc, 0.45f); } }
+        public override Color MenuBorder { get { return T.Line; } }
+        public override Color ToolStripDropDownBackground { get { return T.Card; } }
+        public override Color ImageMarginGradientBegin { get { return T.Card; } }
+        public override Color ImageMarginGradientMiddle { get { return T.Card; } }
+        public override Color ImageMarginGradientEnd { get { return T.Card; } }
+        public override Color SeparatorDark { get { return T.Line; } }
+        public override Color SeparatorLight { get { return T.Card; } }
+    }
+    class DarkRenderer : ToolStripProfessionalRenderer
+    {
+        public DarkRenderer() : base(new DarkColors()) { RoundedEdges = true; }
+        protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
+        {
+            e.TextColor = !e.Item.Enabled ? T.Mix(T.Sub, T.Card, 0.4f) : e.Item.Tag as string == "danger" ? T.Bad : e.Item.Tag as string == "ok" ? T.Good : T.Txt;
+            base.OnRenderItemText(e);
+        }
+    }
+
     // ---------------------------------------------------------------- main form
     class MainForm : Form
     {
         [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr h, int a, ref int v, int s);
 
-        Panel side, main; FlowLayoutPanel list; Label lTitle, lSub, lDisks, lFoot, lModel, lStatus; RBtn bRefresh, bSave, bOpen;
+        Panel side, main; FlowLayoutPanel list; Label lTitle, lSub, lDisks, lFoot, lModel, lStatus; RBtn bRefresh, bSave, bOpen, bUpd;
         Chips chips; CardPanel gaugeCard, content, actions; Gauge gauge; Tile tHours, tTemp, tLife, tWritten, tTest, tSerial;
         RBtn tabSum, tabScan, tabId, tabRaw, bFull, bScan, bShort, bLong, bStop, bEject, bBench, bFake; ProgLine prog; FlashTest ft;
         Panel hostSum, hostId; RowView vSum, vId; SpeedGraph graph; TextBox raw;
@@ -708,7 +823,7 @@ namespace KKVDiskHealth
             Resize += (s, e) => DoLayout();
             FormClosing += (s, e) =>
             {
-                if (Busy && MessageBox.Show("กำลังทดสอบอยู่ ปิดโปรแกรมเลยไหม?\n(Self-test ในตัวดิสก์จะทำต่อเอง แต่การสแกนจะหยุด)", "KKV Disk Health", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) e.Cancel = true;
+                if (Busy && Dlg.Show("กำลังทดสอบอยู่ ปิดโปรแกรมเลยไหม?\n(Self-test ในตัวดิสก์จะทำต่อเอง แต่การสแกนจะหยุด)", "KKV Disk Health", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) e.Cancel = true;
             };
         }
         protected override void OnHandleCreated(EventArgs e)
@@ -743,6 +858,7 @@ namespace KKVDiskHealth
             chips = new Chips();
             bSave = new RBtn("บันทึกรายงาน") { Font = T.F(9f, FontStyle.Bold) }; bSave.Click += (s, e) => SaveReport(false);
             bOpen = new RBtn("โฟลเดอร์รายงาน") { Font = T.F(9f, FontStyle.Bold) }; bOpen.Click += (s, e) => Process.Start("explorer.exe", reportDir);
+            bUpd = new RBtn("⟳  เช็คอัปเดต") { Font = T.F(9f, FontStyle.Bold) }; bUpd.Click += (s, e) => { if (!Busy) CheckUpdate(true); };
             gaugeCard = new CardPanel(); gauge = new Gauge(); gaugeCard.Controls.Add(gauge);
             tHours = new Tile { Title = "ชั่วโมงใช้งาน" }; tTemp = new Tile { Title = "อุณหภูมิ" }; tLife = new Tile { Title = "อายุคงเหลือ / สภาพ" };
             tWritten = new Tile { Title = "ข้อมูลที่เคยเขียน" }; tTest = new Tile { Title = "Self-test ล่าสุด" }; tSerial = new Tile { Title = "ซีเรียล / เฟิร์มแวร์" };
@@ -774,7 +890,7 @@ namespace KKVDiskHealth
             tip.SetToolTip(bEject, "ถอดดิสก์ USB อย่างปลอดภัย (Safely Remove) แล้วค่อยดึงสายออก");
             tip.SetToolTip(bLong, "ให้ตัวดิสก์ตรวจผิวจานเองทั้งลูก — ไม่ลบข้อมูล");
             actions.Controls.AddRange(new Control[] { bFull, bScan, bShort, bLong, bStop, bEject, bBench, bFake, prog, lStatus });
-            main.Controls.AddRange(new Control[] { lModel, chips, bSave, bOpen, gaugeCard, tHours, tTemp, tLife, tWritten, tTest, tSerial, tabSum, tabScan, tabId, tabRaw, content, actions });
+            main.Controls.AddRange(new Control[] { lModel, chips, bSave, bOpen, bUpd, gaugeCard, tHours, tTemp, tLife, tWritten, tTest, tSerial, tabSum, tabScan, tabId, tabRaw, content, actions });
             foreach (Control c in main.Controls) if (c is Tile || c is Chips || c is RBtn) c.BackColor = T.BG;
             SetActions(false);
             DoLayout();
@@ -791,7 +907,8 @@ namespace KKVDiskHealth
             list.SetBounds(T.P(16), T.P(146), sw - T.P(30), H - T.P(146) - T.P(66));
             lFoot.SetBounds(T.P(22), H - T.P(58), sw - T.P(30), T.P(48));
             int mw = W - sw - pad * 2, x0 = pad, y = pad;
-            lModel.SetBounds(x0, y - T.P(4), mw - T.P(330), T.P(44)); chips.SetBounds(x0 + T.P(2), y + T.P(42), mw - T.P(330), T.P(28));
+            lModel.SetBounds(x0, y - T.P(4), mw - T.P(470), T.P(44)); chips.SetBounds(x0 + T.P(2), y + T.P(42), mw - T.P(470), T.P(28));
+            bUpd.SetBounds(x0 + mw - T.P(150) - T.P(10) - T.P(140) - T.P(10) - T.P(130), y + T.P(6), T.P(130), T.P(38));
             bOpen.SetBounds(x0 + mw - T.P(150), y + T.P(6), T.P(150), T.P(38)); bSave.SetBounds(x0 + mw - T.P(150) - T.P(10) - T.P(140), y + T.P(6), T.P(140), T.P(38));
             y += T.P(84); int oh = T.P(236), gw = T.P(260), gap = T.P(14);
             gaugeCard.SetBounds(x0, y, gw, oh); gauge.SetBounds(0, 0, gw, oh);
@@ -829,6 +946,42 @@ namespace KKVDiskHealth
         [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)] static extern int CM_Locate_DevNodeW(out uint dn, string id, int flags);
         [DllImport("cfgmgr32.dll")] static extern int CM_Get_Parent(out uint p, uint dn, int flags);
         [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)] static extern int CM_Request_Device_EjectW(uint dn, out int veto, StringBuilder name, int len, int flags);
+        void ShowMenu(DiskCard card, Point at)
+        {
+            var d = card.D;
+            if (sel != d) { if (Busy) { Status("กำลังทดสอบอยู่ — รอให้เสร็จหรือกด \"หยุด\" ก่อน", T.Warn); return; } SelectDisk(d); }
+            var m = new ContextMenuStrip { Renderer = new DarkRenderer(), Font = T.F(10f), ShowImageMargin = false, BackColor = T.Card, Padding = new Padding(T.P(4)) };
+            Func<string, bool, Action, string, ToolStripMenuItem> add = (t, en, a, tag) =>
+            {
+                var it = new ToolStripMenuItem(t) { Enabled = en, Tag = tag, Padding = new Padding(T.P(6), T.P(5), T.P(6), T.P(5)) };
+                it.Click += (s, e) => a(); m.Items.Add(it); return it;
+            };
+            var hdr = new ToolStripLabel("ดิสก์ #" + d.Num + " · " + d.Model) { Font = T.F(9f, FontStyle.Bold), ForeColor = T.Sub, Padding = new Padding(T.P(6), T.P(4), T.P(6), T.P(4)) };
+            m.Items.Add(hdr); m.Items.Add(new ToolStripSeparator());
+            bool idle = !Busy;
+            add("⟳   อ่าน SMART ใหม่", idle && d.Dev != null, () => ReadSelected(), null);
+            add("★   ทดสอบละเอียด", bFull.Enabled, () => StartFull(), null);
+            add("     สแกนผิวดิสก์", bScan.Enabled, () => StartScanAsk(), null);
+            add("     Short test", bShort.Enabled, () => StartTest("short"), null);
+            add("     Extended test", bLong.Enabled, () => StartTest("long"), null);
+            add("⚡   วัดความเร็ว", bBench.Enabled, () => StartFlash(true), null);
+            add("🔍   ทดสอบความจุจริง", bFake.Enabled, () => StartFlash(false), null);
+            m.Items.Add(new ToolStripSeparator());
+            string root = FlashTest.RootOf(d.Num);
+            add("📂   เปิดไดรฟ์ " + (root ?? "(ไม่มี)"), root != null, () => Process.Start("explorer.exe", root), null);
+            add("📋   คัดลอก รุ่น + ซีเรียล", true, () =>
+            {
+                string s = d.Model + (d.H != null ? "  S/N " + d.H.Serial + "  FW " + d.H.FW + "  สุขภาพ " + d.H.Score + "%" : "");
+                Clipboard.SetText(s); Status("คัดลอกแล้ว: " + s, T.Good);
+            }, null);
+            add("💾   บันทึกรายงาน", bSave.Enabled, () => SaveReport(false), null);
+            add("🖴   เปิด Disk Management", true, () => Process.Start("diskmgmt.msc"), null);
+            m.Items.Add(new ToolStripSeparator());
+            add("⏏   ถอดอุปกรณ์", bEject.Enabled, () => DoEject(), "ok");
+            if (Busy) add("■   หยุดการทดสอบ", true, () => StopAll(), "danger");
+            m.Closed += (s, e) => BeginInvoke((Action)(() => m.Dispose()));
+            m.Show(card, at);
+        }
         void CheckUpdate(bool manual)
         {
             ThreadPool.QueueUserWorkItem(_ =>
@@ -837,9 +990,9 @@ namespace KKVDiskHealth
                 try { has = Updater.Check(); } catch (Exception ex) { err = ex.Message; }
                 BeginInvoke((Action)(() =>
                 {
-                    if (!has) { if (manual) MessageBox.Show(err != null ? "เช็คอัปเดตไม่ได้ (ไม่มีเน็ต?)\n" + err : "เป็นเวอร์ชันล่าสุดแล้ว (v" + Updater.Version + ")", "อัปเดต"); return; }
+                    if (!has) { if (manual) Dlg.Show(err != null ? "เช็คอัปเดตไม่ได้ (ไม่มีเน็ต?)\n" + err : "เป็นเวอร์ชันล่าสุดแล้ว (v" + Updater.Version + ")", "อัปเดต"); return; }
                     if (Busy) { Status("มีเวอร์ชันใหม่ v" + Updater.NewVer + " — คลิกชื่อแอปมุมซ้ายบนเพื่ออัปเดตเมื่อทดสอบเสร็จ", T.Acc2); return; }
-                    if (MessageBox.Show("มีเวอร์ชันใหม่ v" + Updater.NewVer + " (ตอนนี้ v" + Updater.Version + ")\n\n" + Updater.Notes + "\n\nอัปเดตเลยไหม? แอปจะเปิดใหม่เอง", "อัปเดต KKV Disk Health", MessageBoxButtons.YesNo, MessageBoxIcon.Information) != DialogResult.Yes) return;
+                    if (Dlg.Show("มีเวอร์ชันใหม่ v" + Updater.NewVer + " (ตอนนี้ v" + Updater.Version + ")\n\n" + Updater.Notes + "\n\nอัปเดตเลยไหม? แอปจะเปิดใหม่เอง", "อัปเดต KKV Disk Health", MessageBoxButtons.YesNo, MessageBoxIcon.Information) != DialogResult.Yes) return;
                     Status("กำลังดาวน์โหลดเวอร์ชันใหม่...", T.Acc); Cursor = Cursors.WaitCursor;
                     ThreadPool.QueueUserWorkItem(__ =>
                     {
@@ -854,7 +1007,7 @@ namespace KKVDiskHealth
             if (sel == null || Busy) return;
             var d = sel;
             if ((d.Bus != "USB" && d.Bus != "SD") || d.Boot) { Status("ถอดได้เฉพาะดิสก์ USB / SD เท่านั้น", T.Warn); return; }
-            if (MessageBox.Show("ถอดดิสก์ #" + d.Num + "  " + d.Model + " (" + d.SizeText + ") อย่างปลอดภัย?\nปิดไฟล์/โปรแกรมที่เปิดจากดิสก์นี้ก่อน", "ถอดอุปกรณ์", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            if (Dlg.Show("ถอดดิสก์ #" + d.Num + "  " + d.Model + " (" + d.SizeText + ") อย่างปลอดภัย?\nปิดไฟล์/โปรแกรมที่เปิดจากดิสก์นี้ก่อน", "ถอดอุปกรณ์", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
             string pnp = null;
             try { using (var q = new ManagementObjectSearcher("SELECT PNPDeviceID FROM Win32_DiskDrive WHERE Index=" + d.Num)) foreach (ManagementObject o in q.Get()) pnp = "" + o["PNPDeviceID"]; } catch { }
             uint dn;
@@ -864,7 +1017,7 @@ namespace KKVDiskHealth
             {
                 int vt; var sb = new StringBuilder(512);
                 int r = CM_Request_Device_EjectW(dn, out vt, sb, 512, 0);
-                if (r == 0 && vt == 0) { Status("✔ ถอดเรียบร้อย — ดึงสาย USB ออกได้เลย", T.Good); MessageBox.Show("ถอดเรียบร้อย ดึงสายออกได้เลยครับ", "ถอดอุปกรณ์", MessageBoxButtons.OK, MessageBoxIcon.Information); LoadDisks(); return; }
+                if (r == 0 && vt == 0) { Status("✔ ถอดเรียบร้อย — ดึงสาย USB ออกได้เลย", T.Good); Dlg.Show("ถอดเรียบร้อย ดึงสายออกได้เลยครับ", "ถอดอุปกรณ์", MessageBoxButtons.OK, MessageBoxIcon.Information); LoadDisks(); return; }
                 if (vt != 0) veto = sb.ToString();
                 uint p; if (CM_Get_Parent(out p, dn, 0) != 0) break; dn = p;
             }
@@ -894,6 +1047,7 @@ namespace KKVDiskHealth
                     {
                         var c = new DiskCard(d) { Width = list.ClientSize.Width - T.P(2) };
                         c.Click += (s, e) => SelectDisk(((DiskCard)s).D);
+                        c.MouseUp += (s, e) => { if (e.Button == MouseButtons.Right) ShowMenu((DiskCard)s, e.Location); };
                         list.Controls.Add(c);
                     }
                     list.ResumeLayout(); Cursor = Cursors.Default;
@@ -981,7 +1135,7 @@ namespace KKVDiskHealth
             if (sel == null || sel.Dev == null || cur == null) return;
             if (kind == "long" && !full)
             {
-                if (MessageBox.Show("เริ่ม Extended test ดิสก์ #" + sel.Num + " (" + cur.Model + ")?\n\nใช้เวลาประมาณ " + cur.LongMin + " นาที — ไม่ลบข้อมูล\nระหว่างทดสอบห้ามถอดสายหรือปิดเครื่อง", "Extended test", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+                if (Dlg.Show("เริ่ม Extended test ดิสก์ #" + sel.Num + " (" + cur.Model + ")?\n\nใช้เวลาประมาณ " + cur.LongMin + " นาที — ไม่ลบข้อมูล\nระหว่างทดสอบห้ามถอดสายหรือปิดเครื่อง", "Extended test", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
             }
             string r = Smart.Run("-d " + sel.Type + " -t " + kind + " " + sel.Dev);
             if (!Regex.IsMatch(r, "has begun|Testing has begun|test started", RegexOptions.IgnoreCase))
@@ -997,7 +1151,7 @@ namespace KKVDiskHealth
         {
             if (sel == null) return;
             long min = sel.Size / 1048576 / 120 / 60;
-            if (MessageBox.Show("สแกนอ่านทุกเซกเตอร์ของดิสก์ #" + sel.Num + "?\n\nใช้เวลาประมาณ " + min + " นาทีขึ้นไป (ขึ้นกับความเร็วดิสก์)\nอ่านอย่างเดียว — ไม่ลบข้อมูล", "สแกนผิวดิสก์", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            if (Dlg.Show("สแกนอ่านทุกเซกเตอร์ของดิสก์ #" + sel.Num + "?\n\nใช้เวลาประมาณ " + min + " นาทีขึ้นไป (ขึ้นกับความเร็วดิสก์)\nอ่านอย่างเดียว — ไม่ลบข้อมูล", "สแกนผิวดิสก์", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
             full = false; BeginScan();
         }
         void BeginScan()
@@ -1014,7 +1168,7 @@ namespace KKVDiskHealth
             var msg = "ทดสอบละเอียดดิสก์ #" + sel.Num + "  (" + cur.Model + ")\n\n" +
                 "1) Short self-test  (~2 นาที)\n2) สแกนอ่านทุกเซกเตอร์  (~" + min + " นาทีขึ้นไป)\n3) อ่าน SMART ซ้ำ แล้วเทียบก่อน-หลัง\n\n" +
                 "อ่านอย่างเดียว ไม่ลบข้อมูล  •  ระหว่างทดสอบห้ามถอดสาย\n\nเริ่มเลยไหม?";
-            if (MessageBox.Show(msg, "ทดสอบละเอียด", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            if (Dlg.Show(msg, "ทดสอบละเอียด", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
             full = true; fullBefore = cur; scan = null; graph.Sc = null; StartTest("short");
         }
 
@@ -1080,14 +1234,14 @@ namespace KKVDiskHealth
         {
             if (sel == null || Busy) return;
             string root = FlashTest.RootOf(sel.Num);
-            if (root == null) { MessageBox.Show("ดิสก์ #" + sel.Num + " ยังไม่มีไดรฟ์ (ตัวอักษร) — ต้องฟอร์แมตก่อนจึงจะทดสอบได้\n(โปรแกรมนี้ไม่ฟอร์แมตให้ เพื่อความปลอดภัย)", "KKV Disk Health", MessageBoxButtons.OK, MessageBoxIcon.Information); return; }
+            if (root == null) { Dlg.Show("ดิสก์ #" + sel.Num + " ยังไม่มีไดรฟ์ (ตัวอักษร) — ต้องฟอร์แมตก่อนจึงจะทดสอบได้\n(โปรแกรมนี้ไม่ฟอร์แมตให้ เพื่อความปลอดภัย)", "KKV Disk Health", MessageBoxButtons.OK, MessageBoxIcon.Information); return; }
             if (!bench && sel.Boot) { Status("ไม่ทดสอบความจุบนไดรฟ์ระบบ", T.Warn); return; }
             DriveInfo di; try { di = new DriveInfo(root); var x = di.AvailableFreeSpace; } catch (Exception ex) { Status("อ่านไดรฟ์ " + root + " ไม่ได้: " + ex.Message, T.Bad); return; }
             string head = "ดิสก์ #" + sel.Num + "  " + sel.Model + "  (" + sel.SizeText + ")\nไดรฟ์ " + root + "   ว่าง " + (di.AvailableFreeSpace / 1e9).ToString("0.0") + " GB จาก " + (di.TotalSize / 1e9).ToString("0.0") + " GB\n\n";
             string msg = bench
                 ? head + "วัดความเร็ว: เขียนไฟล์ทดสอบ ~1 GB ในโฟลเดอร์ KKV_TEST แล้ววัด\nSeq read/write และ 4K random read/write (~1–3 นาที)\n\nไฟล์เดิมไม่ถูกแตะ • ไฟล์ทดสอบจะถูกลบเมื่อจบ\n\nเริ่มเลยไหม?"
                 : head + "ทดสอบความจุจริง (จับของปลอม แบบ H2testw):\nเขียนข้อมูลตรวจสอบเต็มพื้นที่ว่างทั้งหมด แล้วอ่านกลับมาเทียบทุก MB\n\n• ไฟล์เดิมไม่ถูกลบ ใช้เฉพาะพื้นที่ว่าง\n• ใช้เวลานาน (การ์ดช้า 64GB อาจหลายชั่วโมง)\n• ระหว่างทดสอบห้ามถอด ห้ามใช้ไดรฟ์นี้\n• ไฟล์ทดสอบจะถูกลบเมื่อจบหรือกดหยุด\n\nยืนยันว่าเป็นดิสก์ที่ถูกตัว แล้วเริ่มเลยไหม?";
-            if (MessageBox.Show(msg, bench ? "วัดความเร็ว" : "ทดสอบความจุจริง", MessageBoxButtons.YesNo, bench ? MessageBoxIcon.Question : MessageBoxIcon.Warning) != DialogResult.Yes) return;
+            if (Dlg.Show(msg, bench ? "วัดความเร็ว" : "ทดสอบความจุจริง", MessageBoxButtons.YesNo, bench ? MessageBoxIcon.Question : MessageBoxIcon.Warning) != DialogResult.Yes) return;
             ft = new FlashTest(); ft.Start(root, bench); ftDisk = sel;
             prog.Value = 0; prog.Visible = true; SetActions(false); ShowTab(3); timer.Interval = 700; timer.Start();
         }
@@ -1141,7 +1295,7 @@ namespace KKVDiskHealth
             string file = Path.Combine(reportDir, (t.Bench ? "SPEED_" : "CAPACITY_") + Regex.Replace(d.Model, @"[^\w-]", "") + "_" + DateTime.Now.ToString("yyyy-MM-dd_HHmm") + ".txt");
             try { File.WriteAllText(file, sb.ToString(), new UTF8Encoding(true)); } catch { file = "(บันทึกไม่ได้)"; }
             Status(verdict + " — บันทึกรายงาน: " + file, vc); System.Media.SystemSounds.Asterisk.Play();
-            MessageBox.Show(sb.ToString().Split(new[] { "\r\n\r\n" }, StringSplitOptions.None).Take(2).Aggregate((a, b) => a + "\r\n\r\n" + b), verdict, MessageBoxButtons.OK, t.Bench || score == 100 ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+            Dlg.Show(sb.ToString().Split(new[] { "\r\n\r\n" }, StringSplitOptions.None).Take(2).Aggregate((a, b) => a + "\r\n\r\n" + b), verdict, MessageBoxButtons.OK, t.Bench || score == 100 ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
         }
 
         void FinishFull()
@@ -1165,7 +1319,7 @@ namespace KKVDiskHealth
             string file = SaveReport(true, sb.ToString());
             Status("ทดสอบละเอียดเสร็จ — บันทึกรายงานแล้ว: " + file, pass ? T.Good : T.Warn);
             System.Media.SystemSounds.Asterisk.Play();
-            MessageBox.Show(sb.ToString(), "ผลทดสอบละเอียด", MessageBoxButtons.OK, pass ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+            Dlg.Show(sb.ToString(), "ผลทดสอบละเอียด", MessageBoxButtons.OK, pass ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
         }
 
         string SaveReport(bool isFull, string summary = null)
@@ -1199,7 +1353,7 @@ namespace KKVDiskHealth
     // ---------------------------------------------------------------- online update (GitHub Releases)
     static class Updater
     {
-        public const string Version = "1.2.0";
+        public const string Version = "1.2.1";
         public const string Repo = "putthipatsri/kkv-disk-health";
         public static string NewVer, Url, Notes;
 
@@ -1241,7 +1395,7 @@ namespace KKVDiskHealth
             Application.EnableVisualStyles(); Application.SetCompatibleTextRenderingDefault(false);
             Updater.Cleanup();
             try { Smart.Extract(); }
-            catch (Exception ex) { MessageBox.Show("แตกไฟล์ smartctl ไม่ได้: " + ex.Message, "KKV Disk Health"); return; }
+            catch (Exception ex) { Dlg.Show("แตกไฟล์ smartctl ไม่ได้: " + ex.Message, "KKV Disk Health"); return; }
             Application.Run(new MainForm());
         }
     }
