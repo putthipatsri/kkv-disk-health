@@ -67,7 +67,7 @@ namespace KKVDiskHealth
 
     class DiskInfo
     {
-        public int Num; public string Model, Bus, Dev, Type; public long Size; public bool Boot; public Health H; public bool Loading;
+        public int Num; public string Model, Bus, Dev, Type; public long Size; public bool Boot; public Health H; public bool Loading; public string Note;
         public string SizeText { get { return Size >= 1000L * 1000 * 1000 * 1000 ? (Size / 1e12).ToString("0.##") + " TB" : (Size / 1e9).ToString("0") + " GB"; } }
     }
 
@@ -206,7 +206,9 @@ namespace KKVDiskHealth
                 using (var f = File.Create(Exe)) s.CopyTo(f);
             }
         }
-        public static string Run(string args)
+        public static string Run(string args) { return Run(args, 45000); }
+        // never blocks forever: a hung USB bridge can freeze smartctl inside the kernel
+        public static string Run(string args, int timeoutMs)
         {
             try
             {
@@ -215,24 +217,21 @@ namespace KKVDiskHealth
                     UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true,
                     CreateNoWindow = true, StandardOutputEncoding = Encoding.UTF8
                 };
-                using (var p = Process.Start(psi))
+                var p = Process.Start(psi);
+                var o = p.StandardOutput.ReadToEndAsync(); var e = p.StandardError.ReadToEndAsync();
+                if (!p.WaitForExit(timeoutMs))
                 {
-                    string o = p.StandardOutput.ReadToEnd(); string e = p.StandardError.ReadToEnd(); p.WaitForExit(120000);
-                    return o + e;
+                    try { p.Kill(); } catch { }
+                    return "TIMEOUT ดิสก์ไม่ตอบสนอง (ค้าง) หลัง " + timeoutMs / 1000 + " วินาที";
                 }
+                p.WaitForExit(); string r = o.Result + e.Result; p.Dispose(); return r;
             }
             catch (Exception ex) { return "ERROR " + ex.Message; }
         }
+        static string SdName(int n) { string s = ""; n++; while (n > 0) { n--; s = (char)('a' + n % 26) + s; n /= 26; } return "/dev/sd" + s; }
         public static List<DiskInfo> ListDisks()
         {
-            var map = new Dictionary<int, string[]>();
-            foreach (var line in Run("--scan").Split('\n'))
-            {
-                var m = Regex.Match(line, @"^/dev/sd([a-z]+)\s+-d\s+(\S+)");
-                if (!m.Success) continue;
-                int n = 0; foreach (char ch in m.Groups[1].Value) n = n * 26 + (ch - 'a' + 1);
-                map[n - 1] = new[] { "/dev/sd" + m.Groups[1].Value, m.Groups[2].Value };
-            }
+            // no "smartctl --scan": it opens every disk in turn, so one hung disk would block the whole list
             var list = new List<DiskInfo>();
             var bus = new Dictionary<int, string> { { 1, "SCSI" }, { 3, "ATA" }, { 7, "USB" }, { 8, "RAID" }, { 10, "SAS" }, { 11, "SATA" }, { 12, "SD" }, { 17, "NVMe" } };
             using (var q = new ManagementObjectSearcher(@"root\Microsoft\Windows\Storage", "SELECT Number,FriendlyName,BusType,Size,IsBoot,IsSystem FROM MSFT_Disk"))
@@ -242,12 +241,18 @@ namespace KKVDiskHealth
                     d.Num = Convert.ToInt32(o["Number"]); d.Model = ("" + o["FriendlyName"]).Trim();
                     int b = Convert.ToInt32(o["BusType"]); d.Bus = bus.ContainsKey(b) ? bus[b] : "อื่น ๆ";
                     d.Size = Convert.ToInt64(o["Size"]); d.Boot = Convert.ToBoolean(o["IsBoot"]) || Convert.ToBoolean(o["IsSystem"]);
-                    if (map.ContainsKey(d.Num)) { d.Dev = map[d.Num][0]; d.Type = map[d.Num][1]; }
+                    if (d.Bus != "SD") { d.Dev = SdName(d.Num); d.Type = d.Bus == "NVMe" ? "nvme" : d.Bus == "USB" ? "sat" : d.Bus == "SATA" || d.Bus == "ATA" ? "ata" : "auto"; }
                     list.Add(d);
                 }
             return list.OrderBy(x => x.Num).ToList();
         }
-        public static Health Read(DiskInfo d) { return Health.Parse(Run("-d " + d.Type + " -x " + d.Dev)); }
+        public static Health Read(DiskInfo d)
+        {
+            string r = Run("-d " + d.Type + " -x " + d.Dev);
+            if (r.StartsWith("TIMEOUT")) { d.Note = "ดิสก์ไม่ตอบสนอง (ค้าง) — ถอดสายแล้วเสียบใหม่"; return null; }
+            if (r.IndexOf("START OF INFORMATION SECTION", StringComparison.Ordinal) < 0 || !Regex.IsMatch(r, @"(?m)^Serial Number:")) { d.Note = null; return null; }
+            d.Note = null; return Health.Parse(r);
+        }
     }
 
     // ---------------------------------------------------------------- surface read scan
@@ -1106,17 +1111,23 @@ namespace KKVDiskHealth
                     Status("พบดิสก์ " + disks.Count + " ตัว — กำลังอ่านสุขภาพทุกตัว...", T.Sub);
                     if (sel != null) { var again = disks.FirstOrDefault(x => x.Num == sel.Num); sel = null; if (again != null) SelectDisk(again); }
                 }));
-                foreach (var d in ds)
+                // read every disk in parallel — a hung disk only delays itself
+                int left = ds.Count(x => x.Dev != null);
+                if (left == 0) BeginInvoke((Action)(() => { if (!Busy) Status("พร้อม — คลิกดิสก์ทางซ้ายเพื่อดูรายละเอียด", T.Sub); }));
+                foreach (var d0 in ds)
                 {
-                    if (d.Dev == null) continue;
-                    var h = Smart.Read(d); var dd = d;
-                    BeginInvoke((Action)(() =>
+                    if (d0.Dev == null) continue;
+                    var dd = d0; dd.Loading = true;
+                    ThreadPool.QueueUserWorkItem(__ =>
                     {
-                        dd.H = h; RefreshCards();
-                        if (sel == dd && !Busy) ShowHealth(h);
-                    }));
+                        var h = Smart.Read(dd);
+                        BeginInvoke((Action)(() =>
+                        {
+                            dd.Loading = false; Gotten(dd, h);
+                            if (--left == 0 && !Busy) Status("พร้อม — คลิกดิสก์ทางซ้ายเพื่อดูรายละเอียด", T.Sub);
+                        }));
+                    });
                 }
-                BeginInvoke((Action)(() => { if (!Busy) Status("พร้อม — คลิกดิสก์ทางซ้ายเพื่อดูรายละเอียด", T.Sub); }));
             });
         }
         void RefreshCards() { foreach (DiskCard c in list.Controls) { c.Sel = c.D == sel; c.Invalidate(); } }
@@ -1138,6 +1149,7 @@ namespace KKVDiskHealth
                     Status("แฟลชไดรฟ์/SD ไม่มี SMART — ใช้ \"ทดสอบความจุจริง\" จับของปลอม, \"วัดความเร็ว\" หรือ \"สแกนผิวดิสก์\"", T.Cyan);
                 }
                 else Status("smartctl อ่านดิสก์นี้ไม่ได้ (ตัวแปลง USB อาจไม่รองรับ) — ยังสแกน/วัดความเร็ว/ทดสอบความจุได้", T.Warn);
+                if (d.Note != null) { gauge.Set(-1, "ไม่ตอบสนอง", T.Bad); Status("⚠ " + d.Note, T.Bad); }
                 SetActions(true); return;
             }
             if (d.H != null) ShowHealth(d.H); else { gauge.Set(-1, "กำลังอ่าน...", T.Sub); SetActions(false); }
@@ -1145,13 +1157,19 @@ namespace KKVDiskHealth
         }
         void ReadSelected()
         {
-            var d = sel; if (d == null || d.Dev == null) return;
-            Status("กำลังอ่าน SMART ของดิสก์ #" + d.Num + "...", T.Acc);
+            var d = sel; if (d == null || d.Dev == null || d.Loading) return;
+            Status("กำลังอ่าน SMART ของดิสก์ #" + d.Num + "...", T.Acc); d.Loading = true;
             ThreadPool.QueueUserWorkItem(_ =>
             {
                 var h = Smart.Read(d);
-                BeginInvoke((Action)(() => { d.H = h; RefreshCards(); if (sel == d) { ShowHealth(h); Status("อ่านค่าเสร็จ — " + h.VerdictText, T.Lv(h.Verdict)); } }));
+                BeginInvoke((Action)(() => { d.Loading = false; Gotten(d, h); if (sel == d && h != null) Status("อ่านค่าเสร็จ — " + h.VerdictText, T.Lv(h.Verdict)); }));
             });
+        }
+        // SMART result arrived (h == null: no SMART / hung) — UI thread
+        void Gotten(DiskInfo d, Health h)
+        {
+            if (h == null) { d.Dev = null; d.H = null; RefreshCards(); if (sel == d && !Busy) SelectDisk(d); return; }
+            d.H = h; RefreshCards(); if (sel == d && !Busy) ShowHealth(h);
         }
 
         void ShowHealth(Health h)
@@ -1239,7 +1257,7 @@ namespace KKVDiskHealth
         {
             if (testKind != null)
             {
-                string c = Smart.Run("-d " + testDisk.Type + " -c " + testDisk.Dev);
+                string c = Smart.Run("-d " + testDisk.Type + " -c " + testDisk.Dev, 10000);
                 int pct = -1; var m = Regex.Match(c, @"(\d+)% of test remaining"); if (m.Success) pct = 100 - int.Parse(m.Groups[1].Value);
                 var m2 = Regex.Match(c, @"\((\d+)% completed\)"); if (m2.Success) pct = int.Parse(m2.Groups[1].Value);
                 if (pct >= 0 || Regex.IsMatch(c, "in progress"))
@@ -1255,7 +1273,8 @@ namespace KKVDiskHealth
                 }
                 timer.Stop(); testKind = null; prog.Visible = false;
                 if (full) { BeginScan(); return; }
-                var h = Smart.Read(testDisk); testDisk.H = h; RefreshCards(); ShowHealth(h); SetActions(true);
+                var h = Smart.Read(testDisk); if (h == null) { SetActions(true); Status("อ่าน SMART หลังทดสอบไม่ได้ — " + (testDisk.Note ?? "ดิสก์อาจหลุด"), T.Bad); return; }
+                testDisk.H = h; RefreshCards(); ShowHealth(h); SetActions(true);
                 bool ok = Regex.IsMatch(h.SelfTest, "without error");
                 Status("ทดสอบเสร็จ — " + h.SelfTest, ok ? T.Good : T.Bad); System.Media.SystemSounds.Asterisk.Play();
                 return;
@@ -1353,7 +1372,8 @@ namespace KKVDiskHealth
         void FinishFull()
         {
             full = false;
-            var h = Smart.Read(sel); sel.H = h; RefreshCards(); ShowHealth(h); SetActions(true);
+            var h = Smart.Read(sel); if (h == null) { SetActions(true); Status("อ่าน SMART หลังทดสอบไม่ได้ — " + (sel.Note ?? "ดิสก์อาจหลุด"), T.Bad); return; }
+            sel.H = h; RefreshCards(); ShowHealth(h); SetActions(true);
             var diff = new List<string>();
             foreach (var r in h.Rows)
             {
@@ -1405,7 +1425,7 @@ namespace KKVDiskHealth
     // ---------------------------------------------------------------- online update (GitHub Releases)
     static class Updater
     {
-        public const string Version = "1.2.2";
+        public const string Version = "1.2.3";
         public const string Repo = "putthipatsri/kkv-disk-health";
         public static string NewVer, Url, Notes;
 
